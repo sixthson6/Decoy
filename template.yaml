@@ -1,38 +1,244 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Automating IAM Resources with GitSync
+Description: >
+  AWS CloudFormation template to create a secure, isolated private VPC environment
+  with an EC2 instance that has no public internet access. The instance can
+  securely access S3 via a VPC Gateway Endpoint and be managed via SSM Session
+  Manager using VPC Interface Endpoints.
+
+Parameters:
+  VpcCidr:
+    Type: String
+    Default: 10.0.0.0/16
+    Description: CIDR block for the VPC.
+  PrivateSubnetCidr:
+    Type: String
+    Default: 10.0.1.0/24
+    Description: CIDR block for the private subnet.
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    Description: EC2 instance type for the private instance.
+  S3Bucket1Name:
+    Type: String
+    Default: my-private-app-data-s3-1
+    Description: Name for the first S3 bucket. Must be globally unique.
+  S3Bucket2Name:
+    Type: String
+    Default: my-private-app-data-s3-2
+    Description: Name for the second S3 bucket. Must be globally unique.
 
 Resources:
-  S3Group:
-    Type: AWS::IAM::Group
+  # === VPC and Subnet =========================================================
+  LabVPC:
+    Type: AWS::EC2::VPC
     Properties:
-      GroupName: S3-GroupA
+      CidrBlock: !Ref VpcCidr
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - Key: Name
+          Value: PrivateS3VPC
+
+  PrivateSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref LabVPC
+      CidrBlock: !Ref PrivateSubnetCidr
+      MapPublicIpOnLaunch: false # Crucial for a private subnet
+      Tags:
+        - Key: Name
+          Value: PrivateSubnet-S3
+
+  # === Route Tables for Isolation =============================================
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref LabVPC
+      Tags:
+        - Key: Name
+          Value: PrivateRouteTable-S3
+
+  SubnetRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet
+      RouteTableId: !Ref PrivateRouteTable
+
+  # === Security Groups ========================================================
+  # This SG allows instances to communicate with the VPC Endpoints
+  VpcEndpointSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security Group for VPC Endpoints
+      VpcId: !Ref LabVPC
+      SecurityGroupIngress:
+        - IpProtocol: -1 # Allow all protocols
+          FromPort: -1
+          ToPort: -1
+          SourceSecurityGroupId: !Ref SsmEc2InstanceSG # Allow traffic from EC2 instance
+      Tags:
+        - Key: Name
+          Value: VpcEndpointSG
+
+  # This SG is for the EC2 instance itself
+  SsmEc2InstanceSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security Group for EC2 instance
+      VpcId: !Ref LabVPC
+      SecurityGroupEgress:
+        - IpProtocol: -1 # Allow all outbound traffic to all destinations
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: SsmEc2InstanceSG
+
+  # === S3 Buckets =============================================================
+  # Note: Bucket names must be globally unique
+  S3Bucket1:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref S3Bucket1Name
+      Tags:
+        - Key: Name
+          Value: S3-DataBucket1
+  
+  S3Bucket2:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref S3Bucket2Name
+      Tags:
+        - Key: Name
+          Value: S3-DataBucket2
+
+  # === IAM Role for EC2 Instance ==============================================
+  SsmEc2Role:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-SsmS3Ec2Role"
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
       ManagedPolicyArns:
-        - arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: S3AccessPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:ListAllMyBuckets
+                  - s3:GetBucketLocation
+                Resource: "*"
+              - Effect: Allow
+                Action: s3:*
+                Resource:
+                  - !Sub "arn:aws:s3:::${S3Bucket1Name}"
+                  - !Sub "arn:aws:s3:::${S3Bucket1Name}/*"
+                  - !Sub "arn:aws:s3:::${S3Bucket2Name}"
+                  - !Sub "arn:aws:s3:::${S3Bucket2Name}/*"
+      Path: /
 
-  EC2Group:
-    Type: AWS::IAM::Group
+  SsmEc2InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
     Properties:
-      GroupName: EC2-GroupB
-      ManagedPolicyArns:
-        - arn:aws:iam::aws:policy/AmazonEC2ReadOnlyAccess
+      Path: /
+      Roles: [ !Ref SsmEc2Role ]
+      InstanceProfileName: !Sub "${AWS::StackName}-SsmEc2InstanceProfile"
 
-  EC2Group112:
-    Type: AWS::IAM::Group
+  # === EC2 Instance in Private Subnet =========================================
+  PrivateEC2Instance:
+    Type: AWS::EC2::Instance
     Properties:
-      GroupName: EC2-01-GroupB
-      ManagedPolicyArns:
-        - arn:aws:iam::aws:policy/AmazonEC2ReadOnlyAccess
+      InstanceType: !Ref InstanceType
+      ImageId: !Ref AL2AmiParameter
+      SubnetId: !Ref PrivateSubnet
+      SecurityGroupIds:
+        - !Ref SsmEc2InstanceSG
+      IamInstanceProfile: !Ref SsmEc2InstanceProfile
+      Tags:
+        - Key: Name
+          Value: PrivateEC2Instance
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          # No public internet access, so we can't 'yum update' freely
+          echo "EC2 instance provisioned successfully. It has no public IP."
+          echo "You can connect to it via SSM Session Manager."
 
-  EC2User:
-    Type: AWS::IAM::User
+  # === VPC Endpoints ==========================================================
+  # Gateway Endpoint for S3
+  S3VpcGatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
     Properties:
-      UserName: EC2-UserB
-      Groups:
-        - !Ref EC2Group
+      VpcId: !Ref LabVPC
+      RouteTableIds:
+        - !Ref PrivateRouteTable
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.s3"
+      VpcEndpointType: Gateway
 
-  S3User:
-    Type: AWS::IAM::User
+  # Interface Endpoints for SSM Session Manager
+  SsmVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
     Properties:
-      UserName: S3-UserA
-      Groups:
-        - !Ref S3Group
+      VpcId: !Ref LabVPC
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ssm"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds:
+        - !Ref PrivateSubnet
+      SecurityGroupIds:
+        - !Ref VpcEndpointSG
+
+  SsmMessagesVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref LabVPC
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ssmmessages"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds:
+        - !Ref PrivateSubnet
+      SecurityGroupIds:
+        - !Ref VpcEndpointSG
+
+  # A third endpoint for EC2 Messages is often required by SSM
+  Ec2MessagesVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref LabVPC
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ec2messages"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds:
+        - !Ref PrivateSubnet
+      SecurityGroupIds:
+        - !Ref VpcEndpointSG
+
+  # SSM Parameter for the AMI ID (as per previous template)
+  AL2AmiParameter:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/amzn2-ami-hvm-x86_64-gp2
+    Description: SSM Parameter for latest Amazon Linux 2 AMI
+
+Outputs:
+  VpcId:
+    Value: !Ref LabVPC
+    Description: The ID of the new VPC.
+  PrivateSubnetId:
+    Value: !Ref PrivateSubnet
+    Description: The ID of the private subnet.
+  PrivateInstanceId:
+    Value: !Ref PrivateEC2Instance
+    Description: The ID of the EC2 instance in the private subnet.
+  S3GatewayEndpointId:
+    Value: !Ref S3VpcGatewayEndpoint
+    Description: The ID of the S3 Gateway Endpoint.
+  SsmEndpointId:
+    Value: !Ref SsmVpcEndpoint
+    Description: The ID of the SSM Interface Endpoint.
