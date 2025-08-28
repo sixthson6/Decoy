@@ -1,9 +1,6 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: >
-  AWS CloudFormation template to create a secure, isolated private VPC environment
-  with an EC2 instance that has no public internet access. The instance can
-  securely access S3 via a VPC Gateway Endpoint and be managed via SSM Session
-  Manager using VPC Interface Endpoints.
+Description: |
+  AWS CloudFormation template to create a secure, isolated private VPC environment with an EC2 instance that has no public internet access. The instance can securely access S3 via a VPC Gateway Endpoint and be managed via SSM Session Manager using VPC Interface Endpoints.
 
 Parameters:
   VpcCidr:
@@ -26,6 +23,11 @@ Parameters:
     Type: String
     Default: my-private-app-data-s3-2
     Description: Name for the second S3 bucket. Must be globally unique.
+  # SSM Parameter for the AMI ID (as per previous template)
+  AL2AmiParameter:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/amzn2-ami-hvm-x86_64-gp2
+    Description: SSM Parameter for latest Amazon Linux 2 AMI
 
 Resources:
   # === VPC and Subnet =========================================================
@@ -72,7 +74,7 @@ Resources:
       GroupDescription: Security Group for VPC Endpoints
       VpcId: !Ref LabVPC
       SecurityGroupIngress:
-        - IpProtocol: -1 # Allow all protocols
+        - IpProtocol: -1
           FromPort: -1
           ToPort: -1
           SourceSecurityGroupId: !Ref SsmEc2InstanceSG # Allow traffic from EC2 instance
@@ -87,7 +89,7 @@ Resources:
       GroupDescription: Security Group for EC2 instance
       VpcId: !Ref LabVPC
       SecurityGroupEgress:
-        - IpProtocol: -1 # Allow all outbound traffic to all destinations
+        - IpProtocol: -1
           CidrIp: 0.0.0.0/0
       Tags:
         - Key: Name
@@ -102,7 +104,7 @@ Resources:
       Tags:
         - Key: Name
           Value: S3-DataBucket1
-  
+
   S3Bucket2:
     Type: AWS::S3::Bucket
     Properties:
@@ -115,7 +117,7 @@ Resources:
   SsmEc2Role:
     Type: AWS::IAM::Role
     Properties:
-      RoleName: !Sub "${AWS::StackName}-SsmS3Ec2Role"
+      RoleName: !Sub ${AWS::StackName}-SsmS3Ec2Role
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -134,22 +136,23 @@ Resources:
                 Action:
                   - s3:ListAllMyBuckets
                   - s3:GetBucketLocation
-                Resource: "*"
+                Resource: '*'
               - Effect: Allow
                 Action: s3:*
                 Resource:
-                  - !Sub "arn:aws:s3:::${S3Bucket1Name}"
-                  - !Sub "arn:aws:s3:::${S3Bucket1Name}/*"
-                  - !Sub "arn:aws:s3:::${S3Bucket2Name}"
-                  - !Sub "arn:aws:s3:::${S3Bucket2Name}/*"
+                  - !Sub arn:aws:s3:::${S3Bucket1Name}
+                  - !Sub arn:aws:s3:::${S3Bucket1Name}/*
+                  - !Sub arn:aws:s3:::${S3Bucket2Name}
+                  - !Sub arn:aws:s3:::${S3Bucket2Name}/*
       Path: /
 
   SsmEc2InstanceProfile:
     Type: AWS::IAM::InstanceProfile
     Properties:
       Path: /
-      Roles: [ !Ref SsmEc2Role ]
-      InstanceProfileName: !Sub "${AWS::StackName}-SsmEc2InstanceProfile"
+      Roles:
+        - !Ref SsmEc2Role
+      InstanceProfileName: !Sub ${AWS::StackName}-SsmEc2InstanceProfile
 
   # === EC2 Instance in Private Subnet =========================================
   PrivateEC2Instance:
@@ -164,12 +167,6 @@ Resources:
       Tags:
         - Key: Name
           Value: PrivateEC2Instance
-      UserData:
-        Fn::Base64: !Sub |
-          #!/bin/bash
-          # No public internet access, so we can't 'yum update' freely
-          echo "EC2 instance provisioned successfully. It has no public IP."
-          echo "You can connect to it via SSM Session Manager."
 
   # === VPC Endpoints ==========================================================
   # Gateway Endpoint for S3
@@ -179,7 +176,7 @@ Resources:
       VpcId: !Ref LabVPC
       RouteTableIds:
         - !Ref PrivateRouteTable
-      ServiceName: !Sub "com.amazonaws.${AWS::Region}.s3"
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.s3
       VpcEndpointType: Gateway
 
   # Interface Endpoints for SSM Session Manager
@@ -187,7 +184,7 @@ Resources:
     Type: AWS::EC2::VPCEndpoint
     Properties:
       VpcId: !Ref LabVPC
-      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ssm"
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.ssm
       VpcEndpointType: Interface
       PrivateDnsEnabled: true
       SubnetIds:
@@ -199,7 +196,7 @@ Resources:
     Type: AWS::EC2::VPCEndpoint
     Properties:
       VpcId: !Ref LabVPC
-      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ssmmessages"
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.ssmmessages
       VpcEndpointType: Interface
       PrivateDnsEnabled: true
       SubnetIds:
@@ -212,19 +209,13 @@ Resources:
     Type: AWS::EC2::VPCEndpoint
     Properties:
       VpcId: !Ref LabVPC
-      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ec2messages"
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.ec2messages
       VpcEndpointType: Interface
       PrivateDnsEnabled: true
       SubnetIds:
         - !Ref PrivateSubnet
       SecurityGroupIds:
         - !Ref VpcEndpointSG
-
-  # SSM Parameter for the AMI ID (as per previous template)
-  AL2AmiParameter:
-    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
-    Default: /aws/service/ami-amazon-linux-latest/amzn2-ami-hvm-x86_64-gp2
-    Description: SSM Parameter for latest Amazon Linux 2 AMI
 
 Outputs:
   VpcId:
